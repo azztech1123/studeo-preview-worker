@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const src = fsSync.readFileSync(new URL('../server.js', import.meta.url), 'utf8');
 const block = src.match(/\/\/ ---- flow magnet frame: begin[^\n]*\n([\s\S]*?)\/\/ ---- flow magnet frame: end ----/);
 if (!block) throw new Error('flow magnet frame markers not found in server.js');
-const { frameLaptopMp4, FRAME_CANVAS } = new Function('spawn', block[1] + '\nreturn { frameLaptopMp4, FRAME_CANVAS };')(spawn);
+const { frameLaptopMp4, findCoverEnd, FRAME_CANVAS } = new Function('spawn', block[1] + '\nreturn { frameLaptopMp4, findCoverEnd, FRAME_CANVAS };')(spawn);
 
 const framePng = fileURLToPath(new URL('../assets/laptop-frame-wide.png', import.meta.url));
 const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'frame-'));
@@ -46,6 +46,25 @@ check('the recording shows inside the laptop screen', Math.max(...screen) > 60, 
 let threw = false;
 try { await frameLaptopMp4(path.join(dir, 'missing.mp4'), path.join(dir, 'x.mp4'), 0, framePng); } catch { threw = true; }
 check('a missing recording is reported as an error', threw);
+
+// finding where the cover ends: a stand-in recording that shows a "cover" (a block in the middle,
+// white margins left and right) for 3 seconds, then a full-width picture for 5 seconds
+const cov = path.join(dir, 'cover.mp4');
+const mk = spawnSync('ffmpeg', ['-y', '-v', 'error',
+  '-f', 'lavfi', '-i', 'color=c=white:size=1920x1080:rate=30:duration=3',
+  '-f', 'lavfi', '-i', 'color=c=0x336699:size=600x700:rate=30:duration=3',
+  '-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=30:duration=5',
+  '-filter_complex', '[0:v][1:v]overlay=(W-w)/2:(H-h)/2[c];[c][2:v]concat=n=2:v=1:a=0[v]',
+  '-map', '[v]', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', cov]);
+check('stand-in cover recording made', mk.status === 0, String(mk.stderr || '').slice(-200));
+const seen = await findCoverEnd(cov);
+check('cover check: sees the cover at the start', seen.coverSeen === true);
+check('cover check: finds the turn at 3 seconds', seen.turnedAt >= 2.75 && seen.turnedAt <= 3.25, `${seen.turnedAt}s of ${seen.samples} looks`);
+const none = await findCoverEnd(rec);
+check('cover check: a recording with no cover says so', none.coverSeen === false && none.turnedAt === null);
+let threw2 = false;
+try { await findCoverEnd(path.join(dir, 'missing.mp4')); } catch { threw2 = true; }
+check('cover check: a missing recording is reported as an error', threw2);
 
 fsSync.rmSync(dir, { recursive: true, force: true });
 if (failed) { console.error(`${failed} check(s) failed`); process.exit(1); }

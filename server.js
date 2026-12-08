@@ -568,6 +568,52 @@ function frameLaptopMp4(inPath, outPath, skipSec, framePng) {
     proc.on('error', reject);
   });
 }
+
+// Finds where the cover gives way to the first pages, by looking at the recording itself.
+// While the cover is up it sits in the middle of the screen with empty white margins on both
+// sides. Once the first two pages are open the margins are gone. Four times a second, for the
+// first 25 seconds, the cropped picture is shrunk to four grey dots in a row and the two outer
+// dots are read. (The n8n workflow used to do this with twelve Cloudinary pictures per guide.)
+// Returns { coverSeen, turnedAt, samples }. turnedAt is the time in seconds of the first look
+// at which the margins are gone, or null if the cover was not seen or never turned.
+const COVER_WHITE = 244;
+function findCoverEnd(inPath, { seconds = 25, perSecond = 4 } = {}) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-v', 'error',
+      '-t', String(seconds),
+      '-i', inPath,
+      '-an',
+      '-vf',
+      `fps=${perSecond},scale=1920:1080,` +
+        `crop=${FRAME_CROP.w}:${FRAME_CROP.h}:${FRAME_CROP.x}:${FRAME_CROP.y},` +
+        'scale=4:1:flags=area,format=gray',
+      '-f', 'rawvideo',
+      '-',
+    ];
+    const proc = spawn('ffmpeg', args);
+    const chunks = [];
+    let stderr = '';
+    proc.stdout.on('data', (d) => chunks.push(d));
+    proc.stderr.on('data', (d) => (stderr += d));
+    proc.on('close', (code) => {
+      if (code !== 0) return reject(new Error(`ffmpeg cover check exit ${code}: ${stderr.slice(-300)}`));
+      const b = Buffer.concat(chunks);
+      const n = Math.floor(b.length / 4);
+      const isCover = (i) => b[i * 4] >= COVER_WHITE && b[i * 4 + 3] >= COVER_WHITE;
+      const coverSeen = n > 0 && isCover(0);
+      let turnedAt = null;
+      if (coverSeen) {
+        for (let i = 1; i < n; i++) {
+          // two looks in a row, so one odd frame cannot be mistaken for the page turn
+          if (!isCover(i) && (i + 1 >= n || !isCover(i + 1))) { turnedAt = i / perSecond; break; }
+        }
+      }
+      resolve({ coverSeen, turnedAt, samples: n });
+    });
+    proc.on('error', reject);
+  });
+}
 // ---- flow magnet frame: end ----
 
 // ---- flow magnet finish: begin (tests/flow-finish.test.mjs runs this exact code) ----
@@ -592,15 +638,39 @@ async function uploadToR2(localPath, key, contentType = 'video/mp4') {
 //   - no frame:        the plain video goes to R2.
 // It never throws. A failed frame or a failed upload is written to the log, and
 // the answer then points at this worker's own temporary copy, marked storage "local".
-async function finishForFlowMagnet({ jobId, outPath, frame, frameSkipSec, log }) {
+// Where the framed clip starts.
+//   1. the caller's own number, if it sent one (0 to 30 seconds);
+//   2. otherwise where the recording itself shows the cover turning, plus the time the
+//      page turn takes to settle, so the clip opens on a still spread;
+//   3. otherwise the fallback worked out from the timing of the recording steps.
+// The page turn is over within 0.75 s of the first look that shows it (looks are 0.25 s apart).
+const TURN_SETTLE_SEC = 0.75;
+function pickFrameStart({ requested, seen, fallback }) {
+  if (Number.isFinite(requested) && requested >= 0 && requested <= 30) {
+    return { skip: Number(requested.toFixed(2)), from: 'request' };
+  }
+  if (seen && seen.coverSeen && Number.isFinite(seen.turnedAt) && seen.turnedAt >= 1) {
+    return { skip: Number((seen.turnedAt + TURN_SETTLE_SEC).toFixed(2)), from: 'recording' };
+  }
+  return { skip: Number((Number(fallback) || 0).toFixed(2)), from: 'fallback' };
+}
+
+async function finishForFlowMagnet({ jobId, outPath, frame, frameSkipSec, defaultSkipSec, log }) {
   const out = { r2Url: null, framedPath: null, framedUrl: null };
   if (frame === 'laptop') {
     const framedPath = path.join(PREVIEWS_DIR, `${jobId}_framed.mp4`);
     const t0 = Date.now();
     try {
+      let start = null;
+      let seen = null;
       await transcodeGate.acquire();
       try {
-        await frameLaptopMp4(outPath, framedPath, frameSkipSec, LAPTOP_FRAME_PNG);
+        const asked = Number.isFinite(frameSkipSec) && frameSkipSec >= 0 && frameSkipSec <= 30;
+        if (!asked) {
+          try { seen = await findCoverEnd(outPath); } catch (e) { seen = { error: e.message }; }
+        }
+        start = pickFrameStart({ requested: frameSkipSec, seen, fallback: defaultSkipSec });
+        await frameLaptopMp4(outPath, framedPath, start.skip, LAPTOP_FRAME_PNG);
       } finally {
         transcodeGate.release();
       }
@@ -610,8 +680,14 @@ async function finishForFlowMagnet({ jobId, outPath, frame, frameSkipSec, log })
         throw new Error(`framed clip looks wrong: ${dur.toFixed(1)}s, ${st.size} bytes`);
       }
       out.framedPath = framedPath;
-      log.framed = { duration: Number(dur.toFixed(1)), size: st.size, skipSec: frameSkipSec, ms: Date.now() - t0 };
-      console.log(`[${jobId}] framed clip ok: ${dur.toFixed(1)}s, ${st.size} bytes (${Date.now() - t0}ms)`);
+      log.framed = {
+        duration: Number(dur.toFixed(1)), size: st.size,
+        skipSec: start.skip, skipFrom: start.from,
+        coverUntil: seen && Number.isFinite(seen.turnedAt) ? seen.turnedAt : null,
+        coverCheckError: (seen && seen.error) || null,
+        ms: Date.now() - t0,
+      };
+      console.log(`[${jobId}] framed clip ok: ${dur.toFixed(1)}s, ${st.size} bytes, starts at ${start.skip}s (${start.from}) (${Date.now() - t0}ms)`);
     } catch (frameErr) {
       log.framed = { error: frameErr.message, ms: Date.now() - t0 };
       console.warn(`[${jobId}] framed clip failed: ${frameErr.message}`);
@@ -662,6 +738,10 @@ function flowMagnetAnswer(success, baseUrl, jobId) {
     storage: (success.framedUrl || success.r2Url) ? 'r2' : (success.cloudinaryUrl ? 'cloudinary' : 'local'),
     framedError: (success.log.framed && success.log.framed.error) || null,
     r2Error: (success.log.r2 && success.log.r2.error) || null,
+    // where the framed clip starts in the recording, and how that was decided:
+    // "recording" (seen in the video), "request" (the caller's number) or "fallback"
+    framedStartSec: (success.log.framed && Number.isFinite(success.log.framed.skipSec)) ? success.log.framed.skipSec : null,
+    framedStartFrom: (success.log.framed && success.log.framed.skipFrom) || null,
   };
 }
 // ---- flow magnet finish: end ----
@@ -1787,12 +1867,10 @@ async function runFullForwardAttemptUngated({ storybookUrl, jobId, attemptNum, b
     }
 
     // NEW Flow Magnet: the laptop-framed clip and R2 (both optional, see top of file).
-    // The framed clip starts where the cover ends: lead-in + cover + the first page turn.
-    const defaultSkip = leadIn + (COVER_DWELL + TRANSITION) / 1000 + 0.2;
-    const skip = Number.isFinite(frameSkipSec) && frameSkipSec >= 0 && frameSkipSec <= 30
-      ? frameSkipSec
-      : defaultSkip;
-    const extra = await finishForFlowMagnet({ jobId, outPath, frame, frameSkipSec: Number(skip.toFixed(2)), log });
+    // The framed clip starts where the cover ends. finishForFlowMagnet reads that off the
+    // recording itself; this number is only the fallback: lead-in + cover + the first page turn.
+    const defaultSkipSec = leadIn + (COVER_DWELL + TRANSITION) / 1000 + 0.6;
+    const extra = await finishForFlowMagnet({ jobId, outPath, frame, frameSkipSec, defaultSkipSec, log });
 
     log.pass = true;
     log.reason = null;

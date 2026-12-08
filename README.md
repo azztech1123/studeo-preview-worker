@@ -24,7 +24,7 @@ Extra fields in the request:
 | Field | Description |
 |---|---|
 | `frame` | `"laptop"` makes the framed clip. Anything else, or nothing, makes none. |
-| `frameSkipSec` | Seconds cut from the start of the recording before framing. Optional. Default is worked out from the cover timing (about 3.9), so the clip starts on the first spread. Allowed 0 to 30. |
+| `frameSkipSec` | Seconds cut from the start of the recording before framing. Optional, allowed 0 to 30. Leave it out: the worker then looks at the recording itself, finds the moment the cover turns to the first pages, and starts the clip 0.75 seconds after that, on a still spread. If it cannot see a cover, it falls back to a start worked out from the recording steps (about 4.3). |
 
 Extra fields in the answer:
 
@@ -34,6 +34,8 @@ Extra fields in the answer:
 | `storage` | `"r2"` when the clip is on R2 (permanent). `"cloudinary"` when only Cloudinary has the video. `"local"` when the address points at this worker's own disk, which is temporary. **A caller that needs a lasting link must check for `"r2"`.** |
 | `framedError` | Why framing failed, or `null`. |
 | `r2Error` | Why the save to R2 failed, or `null`. |
+| `framedStartSec` | Where in the recording the framed clip starts. |
+| `framedStartFrom` | How that was decided: `"recording"` (seen in the video), `"request"` (the caller sent `frameSkipSec`) or `"fallback"`. |
 
 With `frame: "laptop"` and R2 on, only the framed clip is saved to R2, under `R2_PREFIX/<job id>-framed.mp4`. The plain recording is not kept. Without `frame`, the plain recording is saved as `R2_PREFIX/<job id>.mp4`.
 

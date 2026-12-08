@@ -15,9 +15,10 @@ let failed = 0;
 const check = (name, ok, detail) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ' (' + detail + ')' : ''}`); if (!ok) failed++; };
 
 // Build the lifted code with chosen stand-ins.
-function load({ r2Enabled = true, frameFails = false, uploadFails = false } = {}) {
+function load({ r2Enabled = true, frameFails = false, uploadFails = false, seen = { coverSeen: true, turnedAt: 3.75, samples: 100 }, coverCheckFails = false } = {}) {
   const PREVIEWS_DIR = fsSync.mkdtempSync(path.join(os.tmpdir(), 'finish-'));
   const sent = [];
+  const framedWith = [];
   const gate = { held: 0, max: 0 };
   const deps = {
     fs, path, PREVIEWS_DIR,
@@ -33,15 +34,17 @@ function load({ r2Enabled = true, frameFails = false, uploadFails = false } = {}
       acquire: async () => { gate.held++; gate.max = Math.max(gate.max, gate.held); },
       release: () => { gate.held--; },
     },
-    frameLaptopMp4: async (inPath, outPath) => {
+    findCoverEnd: async () => { if (coverCheckFails) throw new Error('ffmpeg cover check exit 1'); return seen; },
+    frameLaptopMp4: async (inPath, outPath, skipSec) => {
+      framedWith.push(skipSec);
       if (frameFails) throw new Error('ffmpeg frame exit 1');
       await fs.writeFile(outPath, Buffer.alloc(300 * 1024, 1));
     },
     probeDuration: async () => 38.2,
   };
   const names = Object.keys(deps);
-  const make = new Function(...names, block[1] + '\nreturn { uploadToR2, finishForFlowMagnet, readFrameOptions, flowMagnetAnswer };');
-  return Object.assign(make(...names.map((n) => deps[n])), { PREVIEWS_DIR, sent, gate });
+  const make = new Function(...names, block[1] + '\nreturn { uploadToR2, finishForFlowMagnet, readFrameOptions, flowMagnetAnswer, pickFrameStart };');
+  return Object.assign(make(...names.map((n) => deps[n])), { PREVIEWS_DIR, sent, gate, framedWith });
 }
 
 async function plainVideo(dir, jobId) {
@@ -126,6 +129,38 @@ async function plainVideo(dir, jobId) {
   check('options: skip seconds as number or text', m.readFrameOptions({ frameSkipSec: 4 }).frameSkipSec === 4 && m.readFrameOptions({ frameSkipSec: '4.5' }).frameSkipSec === 4.5);
   check('options: bad skip seconds are ignored', m.readFrameOptions({ frameSkipSec: 'soon' }).frameSkipSec === undefined && m.readFrameOptions({ frameSkipSec: null }).frameSkipSec === undefined);
   check('options: nothing sent', same(m.readFrameOptions(undefined), { frame: undefined, frameSkipSec: undefined }));
+}
+
+// 7. where the framed clip starts
+{
+  const m = load();
+  const p = m.pickFrameStart;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  check('start: the caller\'s number wins', same(p({ requested: 6, seen: { coverSeen: true, turnedAt: 3.75 }, fallback: 4.3 }), { skip: 6, from: 'request' }));
+  check('start: otherwise the recording decides, plus settle time', same(p({ requested: undefined, seen: { coverSeen: true, turnedAt: 3.75 }, fallback: 4.3 }), { skip: 4.5, from: 'recording' }));
+  check('start: no cover seen falls back', same(p({ requested: undefined, seen: { coverSeen: false, turnedAt: null }, fallback: 4.3 }), { skip: 4.3, from: 'fallback' }));
+  check('start: a cover that never turns falls back', same(p({ requested: undefined, seen: { coverSeen: true, turnedAt: null }, fallback: 4.3 }), { skip: 4.3, from: 'fallback' }));
+  check('start: a turn in the first second is not believed', p({ requested: undefined, seen: { coverSeen: true, turnedAt: 0.5 }, fallback: 4.3 }).from === 'fallback');
+  check('start: a failed cover check falls back', p({ requested: undefined, seen: { error: 'x' }, fallback: 4.3 }).from === 'fallback');
+  check('start: a number out of range is ignored', p({ requested: 99, seen: null, fallback: 4.3 }).from === 'fallback');
+}
+
+// 8. the whole step with no number from the caller: the recording decides, and the answer says so
+{
+  const m = load({ seen: { coverSeen: true, turnedAt: 9.25, samples: 100 } });
+  const log = {};
+  const outPath = await plainVideo(m.PREVIEWS_DIR, 'job8');
+  const extra = await m.finishForFlowMagnet({ jobId: 'job8', outPath, frame: 'laptop', frameSkipSec: undefined, defaultSkipSec: 4.3, log });
+  check('late cover: the clip is cut where the recording shows the turn', m.framedWith[0] === 10, `${m.framedWith[0]}`);
+  const ans = m.flowMagnetAnswer({ ...extra, log }, 'https://worker.example', 'job8');
+  check('late cover: the answer reports the start and how it was decided', ans.framedStartSec === 10 && ans.framedStartFrom === 'recording', JSON.stringify(ans));
+}
+{
+  const m = load({ coverCheckFails: true });
+  const log = {};
+  const outPath = await plainVideo(m.PREVIEWS_DIR, 'job9');
+  const extra = await m.finishForFlowMagnet({ jobId: 'job9', outPath, frame: 'laptop', frameSkipSec: undefined, defaultSkipSec: 4.3, log });
+  check('cover check fails: the clip is still made, from the fallback', m.framedWith[0] === 4.3 && extra.framedUrl && log.framed.skipFrom === 'fallback' && /cover check/.test(log.framed.coverCheckError || ''), JSON.stringify(log.framed));
 }
 
 if (failed) { console.error(`${failed} check(s) failed`); process.exit(1); }
