@@ -627,7 +627,7 @@ async function uploadToR2(localPath, key, contentType = 'video/mp4') {
     Key: key,
     Body: body,
     ContentType: contentType,
-    CacheControl: 'public, max-age=86400',
+    CacheControl: 'public, max-age=31536000, immutable'   // a clip's name is its own run's, so it never changes: the CDN in front can keep it for good,
   }));
   return { url: `${R2_PUBLIC_URL}/${key}`, key, bytes: body.length };
 }

@@ -47,7 +47,7 @@ Extra variables:
 | `R2_ACCESS_KEY_ID` | for R2 | From an R2 API token limited to this one bucket, Object Read & Write |
 | `R2_SECRET_ACCESS_KEY` | for R2 | Same token |
 | `R2_BUCKET` | for R2 | Bucket name |
-| `R2_PUBLIC_URL` | for R2 | The bucket's public address, no slash at the end |
+| `R2_PUBLIC_URL` | for R2 | The address the clips are served from, no slash at the end. In production this is the CDN in front of the bucket (`https://clips.trystudeo.com`, a bunny.net pull zone), not the bucket's own `r2.dev` address. Uploads still go straight to R2. |
 | `R2_PREFIX` | no | Folder inside the bucket. Default `flow-guide` |
 
 R2 is on only when all five required ones are set. `GET /health` shows `"storage":{"r2":true,...}` and `"laptopFrame":true` when everything is in place.
