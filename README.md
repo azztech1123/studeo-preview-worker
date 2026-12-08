@@ -2,6 +2,56 @@
 
 Generates 15-second MP4 previews of Studeo storybooks.
 
+## The `flow-magnet` branch (NEW Flow Magnet)
+
+This branch is deployed as its own Railway service, next to the original one. The original service keeps deploying from `main` and is not affected.
+
+What it adds, for the long (42 second) recording only:
+
+- **A finished laptop-framed clip.** Send `"frame": "laptop"` and the worker cuts off the cover at the start, places the recording inside the laptop picture (`assets/laptop-frame-wide.png`) on the dark purple background, removes the sound and writes a 1080 × 1094 MP4. This is the clip that goes on page 2 of the Flow guide. Cloudinary used to build it on the fly for every guide.
+- **Storage on Cloudflare R2.** When the five `R2_*` variables are set, the finished clip is saved to the R2 bucket and the answer carries its public address. Cloudinary is not used unless its own variables are also set (leave them unset on this service).
+
+Request:
+
+```bash
+curl -X POST https://YOUR-URL.up.railway.app/render-preview \
+  -H 'Content-Type: application/json' \
+  -d '{"storybookUrl":"https://example.studeoapp.com/","storybookId":"example","version":"long","frame":"laptop"}'
+```
+
+Extra fields in the request:
+
+| Field | Description |
+|---|---|
+| `frame` | `"laptop"` makes the framed clip. Anything else, or nothing, makes none. |
+| `frameSkipSec` | Seconds cut from the start of the recording before framing. Optional. Default is worked out from the cover timing (about 3.9), so the clip starts on the first spread. Allowed 0 to 30. |
+
+Extra fields in the answer:
+
+| Field | Description |
+|---|---|
+| `framedMp4Url` | Address of the framed clip. `null` if framing failed. |
+| `storage` | `"r2"` when the clip is on R2 (permanent). `"cloudinary"` when only Cloudinary has the video. `"local"` when the address points at this worker's own disk, which is temporary. **A caller that needs a lasting link must check for `"r2"`.** |
+| `framedError` | Why framing failed, or `null`. |
+| `r2Error` | Why the save to R2 failed, or `null`. |
+
+With `frame: "laptop"` and R2 on, only the framed clip is saved to R2, under `R2_PREFIX/<job id>-framed.mp4`. The plain recording is not kept. Without `frame`, the plain recording is saved as `R2_PREFIX/<job id>.mp4`.
+
+Extra variables:
+
+| Var | Required | Description |
+|---|---|---|
+| `R2_ENDPOINT` | for R2 | `https://<account id>.r2.cloudflarestorage.com` (shown on the bucket's settings page as "S3 API") |
+| `R2_ACCESS_KEY_ID` | for R2 | From an R2 API token limited to this one bucket, Object Read & Write |
+| `R2_SECRET_ACCESS_KEY` | for R2 | Same token |
+| `R2_BUCKET` | for R2 | Bucket name |
+| `R2_PUBLIC_URL` | for R2 | The bucket's public address, no slash at the end |
+| `R2_PREFIX` | no | Folder inside the bucket. Default `flow-guide` |
+
+R2 is on only when all five required ones are set. `GET /health` shows `"storage":{"r2":true,...}` and `"laptopFrame":true` when everything is in place.
+
+Tests that need no keys: `npm test` (job gate, the frame step run through real ffmpeg, and the save-and-answer rules).
+
 ## Deploy in 5 minutes (no terminal, no CLI)
 
 1. **Create a GitHub repo.** github.com → New repo → name it `studeo-preview-worker` → make it private → Create.

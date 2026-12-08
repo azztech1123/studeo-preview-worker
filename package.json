@@ -1,14 +1,16 @@
 {
   "name": "studeo-preview-worker",
   "version": "1.0.0",
-  "description": "Generates 15s video previews of Studeo storybooks via Hyperbrowser + Playwright",
+  "description": "Generates video previews of Studeo storybooks via Hyperbrowser + Playwright (flow-magnet branch: laptop-framed clip saved to Cloudflare R2)",
   "type": "module",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "test": "node tests/job-gate.test.mjs && node tests/flow-frame.test.mjs && node tests/flow-finish.test.mjs"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.700.0",
     "@hyperbrowser/sdk": "^0.50.0",
     "cloudinary": "^2.5.1",
     "express": "^4.19.2",

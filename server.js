@@ -10,6 +10,8 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { v2 as cloudinary } from 'cloudinary';
+import { fileURLToPath } from 'node:url';
+import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 
 const PREVIEWS_DIR = '/tmp/previews';
 const CINEMAGRAPHS_DIR = '/tmp/cinemagraphs';
@@ -37,6 +39,37 @@ if (CLOUDINARY_ENABLED) {
 } else {
   console.log('cloudinary: DISABLED (missing env vars), falling back to Railway /previews/ URLs');
 }
+
+// ========================================================
+//  NEW Flow Magnet additions (branch flow-magnet)
+// ========================================================
+// 1. Cloudflare R2 storage. Optional: when all five R2_* vars below are set,
+//    finished videos are saved to the R2 bucket and the answer carries their
+//    public R2 address. R2 does not charge when a video is watched.
+// 2. A laptop-framed clip, asked for with { "frame": "laptop" } on a long
+//    render. ffmpeg puts the recording inside the Flow guide's laptop picture
+//    here, so no outside service has to re-edit the video for every guide.
+const R2_ENDPOINT = process.env.R2_ENDPOINT;                   // https://<account id>.r2.cloudflarestorage.com
+const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID;
+const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY;
+const R2_BUCKET = process.env.R2_BUCKET;
+const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || '').replace(/\/+$/, '');   // the bucket's public address
+const R2_PREFIX = (process.env.R2_PREFIX || 'flow-guide').replace(/^\/+|\/+$/g, '');
+const R2_ENABLED = !!(
+  R2_ENDPOINT && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY && R2_BUCKET && R2_PUBLIC_URL
+);
+const r2 = R2_ENABLED
+  ? new S3Client({
+      region: 'auto',
+      endpoint: R2_ENDPOINT,
+      credentials: { accessKeyId: R2_ACCESS_KEY_ID, secretAccessKey: R2_SECRET_ACCESS_KEY },
+    })
+  : null;
+console.log(R2_ENABLED
+  ? `r2: enabled, bucket="${R2_BUCKET}", prefix="${R2_PREFIX}"`
+  : 'r2: DISABLED (missing R2_* env vars)');
+
+const LAPTOP_FRAME_PNG = fileURLToPath(new URL('./assets/laptop-frame-wide.png', import.meta.url));
 
 if (!HB_KEY) {
   console.error('FATAL: HB_KEY env var not set');
@@ -289,12 +322,15 @@ function tidyLocalFiles(jobId, result) {
   // a failed attempt can leave its raw recording behind (a good one already deleted it)
   fs.unlink(path.join(PREVIEWS_DIR, `${jobId}_raw.mp4`)).catch(() => {});
   if (!result || !result.outPath) return;
-  const uploaded = result.ok && result.cloudinaryUrl;
+  // "uploaded" = the address the caller was given lives on Cloudinary or R2.
+  // With a framed clip on R2, the plain recording here is no longer needed either.
+  const uploaded = result.ok && (result.cloudinaryUrl || result.r2Url || result.framedUrl);
   const failed = !result.ok;
-  // Good video that is NOT on Cloudinary: its only copy is here and its address
+  // Good video that is NOT on Cloudinary or R2: its only copy is here and its address
   // points here, so it stays (the 72-hour sweep in cleanupOldFiles removes it).
   if (!uploaded && !failed) return;
   const outPath = result.outPath;
+  const framedPath = result.framedUrl ? result.framedPath : null;   // only a framed clip that reached R2
   const timer = setTimeout(async () => {
     try {
       if (inFlightAttempts.has(jobId)) return;                      // being rendered again right now
@@ -302,6 +338,7 @@ function tidyLocalFiles(jobId, result) {
       if (Date.now() - st.mtimeMs < LOCAL_KEEP_MS - 500) return;    // a newer render wrote it, and has its own timer
       await fs.unlink(outPath);
     } catch {}
+    if (framedPath && !inFlightAttempts.has(jobId)) await fs.unlink(framedPath).catch(() => {});
   }, LOCAL_KEEP_MS);
   timer.unref();
 }
@@ -470,6 +507,164 @@ async function uploadToCloudinary(localPath, jobId) {
     format: result.format,
   };
 }
+
+// ---- flow magnet frame: begin (tests/flow-frame.test.mjs runs this exact code) ----
+// Puts a 1920x1080 storybook recording inside the Flow guide's laptop picture.
+// It reproduces the picture Cloudinary used to build for every guide:
+//   - skip the first skipSec seconds (the cover),
+//   - cut away the browser bar (crop 1900x962 from x=2, y=102),
+//   - shrink to 1012x512 and place it on a 1080x1094 page coloured #15112B,
+//     34 px from the left and 78 px from the top (the laptop's screen),
+//   - lay the laptop picture (1080x1094, see-through screen) on top,
+//   - no sound. Encoding matches trimMp4 so every player can open it.
+const FRAME_CANVAS = { w: 1080, h: 1094, color: '0x15112B' };
+const FRAME_SCREEN = { w: 1012, h: 512, x: 34, y: 78 };
+const FRAME_CROP = { w: 1900, h: 962, x: 2, y: 102 };
+
+function frameLaptopMp4(inPath, outPath, skipSec, framePng) {
+  return new Promise((resolve, reject) => {
+    const filter = [
+      `[0:v]scale=1920:1080,crop=${FRAME_CROP.w}:${FRAME_CROP.h}:${FRAME_CROP.x}:${FRAME_CROP.y},` +
+        `scale=${FRAME_SCREEN.w}:${FRAME_SCREEN.h},` +
+        `pad=${FRAME_CANVAS.w}:${FRAME_CANVAS.h}:${FRAME_SCREEN.x}:${FRAME_SCREEN.y}:color=${FRAME_CANVAS.color},` +
+        'setpts=PTS-STARTPTS[bg]',
+      '[bg][1:v]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p[v]',
+    ].join(';');
+    const args = [
+      '-y',
+      '-ss', Math.max(0, Number(skipSec) || 0).toFixed(3),
+      '-i', inPath,
+      '-loop', '1',
+      '-i', framePng,
+      '-filter_complex', filter,
+      '-map', '[v]',
+      '-an',
+      '-c:v', 'libx264',
+      '-profile:v', 'main',
+      '-level', '4.0',
+      '-pix_fmt', 'yuv420p',
+      '-color_primaries', 'bt709',
+      '-color_trc',       'bt709',
+      '-colorspace',      'bt709',
+      '-color_range',     'tv',
+      '-r', '30',
+      '-g', '60',
+      '-keyint_min', '60',
+      '-bf', '0',
+      '-force_key_frames', '0',
+      '-preset', 'veryfast',
+      '-crf', '26',
+      '-threads', '4',
+      '-movflags', '+faststart+write_colr',
+      outPath,
+    ];
+    const proc = spawn('ffmpeg', args);
+    let stderr = '';
+    proc.stderr.on('data', (d) => (stderr += d));
+    proc.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg frame exit ${code}: ${stderr.slice(-400)}`));
+    });
+    proc.on('error', reject);
+  });
+}
+// ---- flow magnet frame: end ----
+
+// ---- flow magnet finish: begin (tests/flow-finish.test.mjs runs this exact code) ----
+// Save a local file to the R2 bucket. Returns its public address.
+// The name is the job's own, so a second render of the same job replaces the first.
+async function uploadToR2(localPath, key, contentType = 'video/mp4') {
+  if (!R2_ENABLED) throw new Error('r2 not configured');
+  const body = await fs.readFile(localPath);
+  await r2.send(new PutObjectCommand({
+    Bucket: R2_BUCKET,
+    Key: key,
+    Body: body,
+    ContentType: contentType,
+    CacheControl: 'public, max-age=86400',
+  }));
+  return { url: `${R2_PUBLIC_URL}/${key}`, key, bytes: body.length };
+}
+
+// After a long video has passed its checks: make the laptop-framed clip if one
+// was asked for, then save to R2 whatever the caller will link to.
+//   - frame asked for: only the framed clip goes to R2 (the plain recording is not kept there).
+//   - no frame:        the plain video goes to R2.
+// It never throws. A failed frame or a failed upload is written to the log, and
+// the answer then points at this worker's own temporary copy, marked storage "local".
+async function finishForFlowMagnet({ jobId, outPath, frame, frameSkipSec, log }) {
+  const out = { r2Url: null, framedPath: null, framedUrl: null };
+  if (frame === 'laptop') {
+    const framedPath = path.join(PREVIEWS_DIR, `${jobId}_framed.mp4`);
+    const t0 = Date.now();
+    try {
+      await transcodeGate.acquire();
+      try {
+        await frameLaptopMp4(outPath, framedPath, frameSkipSec, LAPTOP_FRAME_PNG);
+      } finally {
+        transcodeGate.release();
+      }
+      const st = await fs.stat(framedPath);
+      const dur = await probeDuration(framedPath);
+      if (st.size < 100 * 1024 || dur < 5) {
+        throw new Error(`framed clip looks wrong: ${dur.toFixed(1)}s, ${st.size} bytes`);
+      }
+      out.framedPath = framedPath;
+      log.framed = { duration: Number(dur.toFixed(1)), size: st.size, skipSec: frameSkipSec, ms: Date.now() - t0 };
+      console.log(`[${jobId}] framed clip ok: ${dur.toFixed(1)}s, ${st.size} bytes (${Date.now() - t0}ms)`);
+    } catch (frameErr) {
+      log.framed = { error: frameErr.message, ms: Date.now() - t0 };
+      console.warn(`[${jobId}] framed clip failed: ${frameErr.message}`);
+      await fs.unlink(framedPath).catch(() => {});
+    }
+  }
+  if (R2_ENABLED) {
+    const t1 = Date.now();
+    try {
+      if (frame === 'laptop') {
+        if (out.framedPath) {
+          const r = await uploadToR2(out.framedPath, `${R2_PREFIX}/${jobId}-framed.mp4`);
+          out.framedUrl = r.url;
+          log.r2 = { framedUrl: r.url, bytes: r.bytes, uploadMs: Date.now() - t1 };
+        }
+      } else {
+        const r = await uploadToR2(outPath, `${R2_PREFIX}/${jobId}.mp4`);
+        out.r2Url = r.url;
+        log.r2 = { url: r.url, bytes: r.bytes, uploadMs: Date.now() - t1 };
+      }
+      if (log.r2) console.log(`[${jobId}] r2 upload ok (${Date.now() - t1}ms)`);
+    } catch (upErr) {
+      log.r2 = { error: upErr.message, uploadMs: Date.now() - t1 };
+      console.warn(`[${jobId}] r2 upload failed, falling back to this worker's copy: ${upErr.message}`);
+    }
+  }
+  return out;
+}
+
+// Reads the two optional fields a caller may send with a long render:
+//   frame: "laptop"       make the laptop-framed clip
+//   frameSkipSec: number  where the framed clip starts (default: where the cover ends)
+function readFrameOptions(body) {
+  const b = body || {};
+  const n = Number(b.frameSkipSec);
+  return {
+    frame: b.frame === 'laptop' ? 'laptop' : undefined,
+    frameSkipSec: b.frameSkipSec !== undefined && b.frameSkipSec !== null && Number.isFinite(n) ? n : undefined,
+  };
+}
+
+// What the long handlers add to their answer for the two additions above.
+function flowMagnetAnswer(success, baseUrl, jobId) {
+  const framedFallback = success.framedPath ? `${baseUrl}/previews/${jobId}_framed.mp4` : null;
+  return {
+    framedMp4Url: success.framedUrl || framedFallback,
+    // where the address the caller should use lives: "r2" stays, "local" is gone within days
+    storage: (success.framedUrl || success.r2Url) ? 'r2' : (success.cloudinaryUrl ? 'cloudinary' : 'local'),
+    framedError: (success.log.framed && success.log.framed.error) || null,
+    r2Error: (success.log.r2 && success.log.r2.error) || null,
+  };
+}
+// ---- flow magnet finish: end ----
 
 async function pollVideoUrl(sessionId, timeoutMs = 120000) {
   const start = Date.now();
@@ -1017,6 +1212,8 @@ app.get('/health', (req, res) => res.json({
   transcodes: transcodeGate.stats(),// single ffmpeg conversions running, over all renders
   localVideos: localFiles,          // finished videos still on this machine's disk
   memoryMb: Math.round(process.memoryUsage().rss / 1048576),
+  storage: { r2: R2_ENABLED, cloudinary: CLOUDINARY_ENABLED },   // which stores this worker is set up to use
+  laptopFrame: fsSync.existsSync(LAPTOP_FRAME_PNG),               // the picture the framed clip needs
 }));
 
 app.get('/previews/:file', (req, res) => {
@@ -1308,7 +1505,7 @@ function runFullForwardAttempt(args) {
   return gatedAttempt(runFullForwardAttemptUngated, args);
 }
 
-async function runFullForwardAttemptUngated({ storybookUrl, jobId, attemptNum, baseUrl }) {
+async function runFullForwardAttemptUngated({ storybookUrl, jobId, attemptNum, baseUrl, frame, frameSkipSec }) {
   let session = null;
   let browser = null;
   const log = { attempt: attemptNum, version: 'long' };
@@ -1589,9 +1786,17 @@ async function runFullForwardAttemptUngated({ storybookUrl, jobId, attemptNum, b
       }
     }
 
+    // NEW Flow Magnet: the laptop-framed clip and R2 (both optional, see top of file).
+    // The framed clip starts where the cover ends: lead-in + cover + the first page turn.
+    const defaultSkip = leadIn + (COVER_DWELL + TRANSITION) / 1000 + 0.2;
+    const skip = Number.isFinite(frameSkipSec) && frameSkipSec >= 0 && frameSkipSec <= 30
+      ? frameSkipSec
+      : defaultSkip;
+    const extra = await finishForFlowMagnet({ jobId, outPath, frame, frameSkipSec: Number(skip.toFixed(2)), log });
+
     log.pass = true;
     log.reason = null;
-    return { ok: true, log, outPath, rawVideoUrl, cloudinaryUrl };
+    return { ok: true, log, outPath, rawVideoUrl, cloudinaryUrl, ...extra };
   } catch (e) {
     log.pass = false;
     log.reason = e.message;
@@ -1604,7 +1809,7 @@ async function runFullForwardAttemptUngated({ storybookUrl, jobId, attemptNum, b
   }
 }
 
-async function runLongRenderJob({ jobId, storybookUrl, baseUrl }) {
+async function runLongRenderJob({ jobId, storybookUrl, baseUrl, frame, frameSkipSec }) {
   const state = JOB_STATE.get(jobId);
   state.status = 'running';
   state.updatedAt = Date.now();
@@ -1623,6 +1828,8 @@ async function runLongRenderJob({ jobId, storybookUrl, baseUrl }) {
         jobId,
         attemptNum: i,
         baseUrl,
+        frame,
+        frameSkipSec,
       });
       attempts.push(result.log);
       if (result.ok) {
@@ -1651,7 +1858,8 @@ async function runLongRenderJob({ jobId, storybookUrl, baseUrl }) {
     const fallbackUrl = `${baseUrl}/previews/${jobId}.mp4`;
     state.status = 'completed';
     state.version = 'long';
-    state.mp4Url = success.cloudinaryUrl || fallbackUrl;
+    state.mp4Url = success.cloudinaryUrl || success.r2Url || fallbackUrl;
+    Object.assign(state, flowMagnetAnswer(success, baseUrl, jobId));
     state.fallbackMp4Url = fallbackUrl;
     state.rawMp4Url = rawVideoUrl;
     state.pageCount = success.log.pageCount;
@@ -1672,6 +1880,7 @@ async function runLongRenderJob({ jobId, storybookUrl, baseUrl }) {
 
 async function handleLongSyncRender(req, res) {
   const { storybookUrl, storybookId } = req.body || {};
+  const frameOpts = readFrameOptions(req.body);
   if (!storybookUrl || typeof storybookUrl !== 'string') {
     return res.status(400).json({ error: 'storybookUrl required' });
   }
@@ -1689,7 +1898,7 @@ async function handleLongSyncRender(req, res) {
   const baseUrl = `${proto}://${host}`;
 
   for (let i = 1; i <= 3; i++) {
-    const result = await runFullForwardAttempt({ storybookUrl, jobId, attemptNum: i, baseUrl });
+    const result = await runFullForwardAttempt({ storybookUrl, jobId, attemptNum: i, baseUrl, ...frameOpts });
     attempts.push(result.log);
     if (result.ok) {
       success = result;
@@ -1707,10 +1916,11 @@ async function handleLongSyncRender(req, res) {
 
   const st = await fs.stat(success.outPath);
   const fallbackUrl = `${baseUrl}/previews/${jobId}.mp4`;
-  const mp4Url = success.cloudinaryUrl || fallbackUrl;
+  const mp4Url = success.cloudinaryUrl || success.r2Url || fallbackUrl;
 
   res.json({
     mp4Url,
+    ...flowMagnetAnswer(success, baseUrl, jobId),
     fallbackMp4Url: fallbackUrl,
     rawMp4Url: rawVideoUrl,
     version: 'long',
@@ -1727,6 +1937,7 @@ async function handleLongSyncRender(req, res) {
 
 async function handleLongAsyncRender(req, res) {
   const { storybookUrl, storybookId } = req.body || {};
+  const frameOpts = readFrameOptions(req.body);
   if (!storybookUrl || typeof storybookUrl !== 'string') {
     return res.status(400).json({ error: 'storybookUrl required' });
   }
@@ -1758,7 +1969,7 @@ async function handleLongAsyncRender(req, res) {
   JOB_STATE.set(jobId, state);
 
   setImmediate(() => {
-    runLongRenderJob({ jobId, storybookUrl, baseUrl }).catch((err) => {
+    runLongRenderJob({ jobId, storybookUrl, baseUrl, ...frameOpts }).catch((err) => {
       console.error(`[${jobId}] runLongRenderJob threw:`, err);
     });
   });
